@@ -1,22 +1,20 @@
 //! Zero-Dependency Work-Stealing Executor & Typed Actor Runtime in Rust (`std` only).
 //!
 //! Architecture:
-//! 1. Lock-Free Chase-Lev Work-Stealing Deque (`Deque` / `Worker` / `Stealer`)
+//! 1. Lock-Free Chase-Lev Work-Stealing Deque (`Worker` / `Stealer`)
 //!    - Power-of-two `CircularBuffer<T>` with dynamic doubling growth
 //!    - Retired-buffer retention in `DequeInner` so concurrent thieves never dereference freed memory
-//!    - Careful Acquire/Release/SeqCst memory ordering following Lê et al. (PPoPP 2013)
+//!    - Acquire/Release/SeqCst memory ordering following Le et al. (PPoPP 2013)
 //! 2. Multi-Threaded M:N Work-Stealing Scheduler (`Executor`)
-//!    - Per-worker Chase-Lev deques + global injector queue
-//!    - Thread-local worker registration for zero-contention LIFO local spawns
-//!    - XorShift64 randomized victim stealing
-//!    - Cooperative work-stealing `join(a, b)` for divide-and-conquer parallelism
-//!    - Idle worker parking/unparking via condition variable with lost-wakeup prevention
-//!    - Clean graceful shutdown
+//!    - Per-worker Chase-Lev deques, global injector queue, and XorShift64 randomized stealing
+//!    - Thread-local worker registration for zero-contention LIFO local spawns and cooperative `join`
+//!    - Atomic runtime telemetry (`ExecutorStats`: tasks executed, local pops, injector pops, steals)
+//!    - Epoch-counter parking/unparking and clean graceful shutdown
 //! 3. Typed Actor Runtime (`ActorSystem`, `ActorRef<M>`, `ActorContext<M>`)
-//!    - Dmitry Vyukov lock-free intrusive MPSC mailbox (`MpscQueue<M>`)
+//!    - Dmitry Vyukov lock-free intrusive MPSC mailbox with optional bounded capacity backpressure
 //!    - Atomic 4-state scheduling state machine guaranteeing mutual exclusion on actor state
-//!    - Asynchronous `send`, request-reply `ask` (oneshot channel with drop-detection)
-//!    - Panic-catching supervision (`catch_unwind`) with automatic actor restart
+//!    - Asynchronous `send` / `try_send`, request-reply `ask` (oneshot channel with drop-detection)
+//!    - Panic-catching supervision (`catch_unwind`), dead-letter tracking, and `SystemStats` telemetry
 
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
@@ -33,18 +31,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-// ============================================================================
-// 1. Lock-Free Chase-Lev Work-Stealing Deque
-// ============================================================================
+// Lock-Free Chase-Lev Work-Stealing Deque
 
-/// Result of a concurrent `steal` attempt by a thief thread.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Steal<T> {
-    /// The deque was observed empty.
     Empty,
-    /// Contended with the owner or another thief; caller should retry.
     Retry,
-    /// Successfully stole an item from the top (oldest end) of the deque.
     Success(T),
 }
 
@@ -385,13 +377,19 @@ impl<T: Send> Stealer<T> {
     }
 }
 
-// ============================================================================
-// 2. Multi-Threaded M:N Work-Stealing Executor
-// ============================================================================
+// Multi-Threaded M:N Work-Stealing Executor
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
-/// Fast non-cryptographic PRNG for randomized victim selection.
+/// Snapshot of work-stealing executor telemetry counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutorStats {
+    pub tasks_executed: u64,
+    pub local_pops: u64,
+    pub injector_pops: u64,
+    pub tasks_stolen: u64,
+}
+
 struct XorShift64 {
     state: u64,
 }
@@ -456,7 +454,7 @@ impl Injector {
 }
 
 struct ParkState {
-    mutex: Mutex<u64>, // notification epoch counter to prevent lost wakeups
+    mutex: Mutex<u64>,
     cvar: Condvar,
     parked: AtomicUsize,
 }
@@ -498,6 +496,10 @@ struct ExecutorShared {
     pending_tasks: AtomicUsize,
     idle_cvar: Condvar,
     idle_mutex: Mutex<()>,
+    tasks_executed: AtomicU64,
+    local_pops: AtomicU64,
+    injector_pops: AtomicU64,
+    tasks_stolen: AtomicU64,
 }
 
 impl ExecutorShared {
@@ -507,10 +509,14 @@ impl ExecutorShared {
             self.idle_cvar.notify_all();
         }
     }
+
+    #[inline]
+    fn run_task(&self, task: Task) {
+        self.tasks_executed.fetch_add(1, Ordering::Relaxed);
+        task();
+    }
 }
 
-/// Per-thread worker context stored in a thread-local during worker execution so
-/// nested `spawn` and `join` calls push directly onto the local Chase-Lev deque.
 struct LocalWorker {
     executor_id: u64,
     worker_id: usize,
@@ -521,29 +527,27 @@ struct LocalWorker {
 }
 
 impl LocalWorker {
-    /// Attempts to obtain one task from local deque, global injector, or random victim.
     fn find_task(&mut self) -> Option<Task> {
         self.ticks = self.ticks.wrapping_add(1);
 
-        // Periodically poll the global injector first (every 61 ticks) to prevent
-        // starvation of external submissions during deep local fork-join workloads.
+        // Periodically poll the global injector (every 61 ticks) to prevent starvation.
         if self.ticks % 61 == 0 {
             if let Some(t) = self.shared.injector.pop() {
+                self.shared.injector_pops.fetch_add(1, Ordering::Relaxed);
                 return Some(t);
             }
         }
 
-        // 1. Fast path: LIFO pop from local Chase-Lev deque.
         if let Some(t) = self.deque.pop() {
+            self.shared.local_pops.fetch_add(1, Ordering::Relaxed);
             return Some(t);
         }
 
-        // 2. Check global injector queue.
         if let Some(t) = self.shared.injector.pop() {
+            self.shared.injector_pops.fetch_add(1, Ordering::Relaxed);
             return Some(t);
         }
 
-        // 3. Randomized work-stealing across peer workers.
         let n = self.shared.num_workers;
         if n > 1 {
             let start = (self.rng.next_u64() as usize) % n;
@@ -554,7 +558,10 @@ impl LocalWorker {
                 }
                 loop {
                     match self.shared.stealers[victim].steal() {
-                        Steal::Success(t) => return Some(t),
+                        Steal::Success(t) => {
+                            self.shared.tasks_stolen.fetch_add(1, Ordering::Relaxed);
+                            return Some(t);
+                        }
                         Steal::Empty => break,
                         Steal::Retry => std::hint::spin_loop(),
                     }
@@ -567,8 +574,6 @@ impl LocalWorker {
 }
 
 thread_local! {
-    /// Raw pointer to the active `LocalWorker` on this thread's stack, valid only
-    /// while inside `worker_loop`.
     static CURRENT_WORKER: Cell<*mut LocalWorker> = const { Cell::new(ptr::null_mut()) };
 }
 
@@ -579,7 +584,6 @@ pub struct Executor {
 }
 
 impl Executor {
-    /// Creates and starts a work-stealing executor with `num_workers` OS threads.
     pub fn new(num_workers: usize) -> Arc<Self> {
         let num_workers = num_workers.max(1);
         let mut workers = Vec::with_capacity(num_workers);
@@ -601,6 +605,10 @@ impl Executor {
             pending_tasks: AtomicUsize::new(0),
             idle_cvar: Condvar::new(),
             idle_mutex: Mutex::new(()),
+            tasks_executed: AtomicU64::new(0),
+            local_pops: AtomicU64::new(0),
+            injector_pops: AtomicU64::new(0),
+            tasks_stolen: AtomicU64::new(0),
         });
 
         let mut handles = Vec::with_capacity(num_workers);
@@ -623,6 +631,15 @@ impl Executor {
 
     pub fn num_workers(&self) -> usize {
         self.shared.num_workers
+    }
+
+    pub fn stats(&self) -> ExecutorStats {
+        ExecutorStats {
+            tasks_executed: self.shared.tasks_executed.load(Ordering::Relaxed),
+            local_pops: self.shared.local_pops.load(Ordering::Relaxed),
+            injector_pops: self.shared.injector_pops.load(Ordering::Relaxed),
+            tasks_stolen: self.shared.tasks_stolen.load(Ordering::Relaxed),
+        }
     }
 
     /// Internal spawn helper that pushes onto the local Chase-Lev deque if invoked
@@ -862,15 +879,13 @@ where
         return (res_a, res_b);
     }
 
-    // A thief already claimed `oper_b`. Help execute other queued/stealable tasks while
-    // waiting for `oper_b` to complete (work-stealing progress guarantee, zero deadlock!).
     while header.state.load(Ordering::Acquire) != DONE {
         let helped = CURRENT_WORKER.with(|cell| {
             let ptr = cell.get();
             // SAFETY: Exclusive to this thread during `worker_loop`.
             let local = unsafe { &mut *ptr };
             if let Some(t) = local.find_task() {
-                t();
+                shared.run_task(t);
                 true
             } else {
                 false
@@ -916,12 +931,11 @@ fn worker_loop(worker_id: usize, deque: Worker<Task>, shared: Arc<ExecutorShared
     loop {
         if let Some(task) = local.find_task() {
             idle_spins = 0;
-            task();
+            shared.run_task(task);
             continue;
         }
 
         if shared.shutdown.load(Ordering::Acquire) && shared.injector.is_empty() {
-            // Double-check all peers are empty before exiting.
             let mut any_left = false;
             for (i, s) in shared.stealers.iter().enumerate() {
                 if i == worker_id {
@@ -929,7 +943,8 @@ fn worker_loop(worker_id: usize, deque: Worker<Task>, shared: Arc<ExecutorShared
                 }
                 match s.steal() {
                     Steal::Success(t) => {
-                        t();
+                        shared.tasks_stolen.fetch_add(1, Ordering::Relaxed);
+                        shared.run_task(t);
                         any_left = true;
                         break;
                     }
@@ -946,7 +961,6 @@ fn worker_loop(worker_id: usize, deque: Worker<Task>, shared: Arc<ExecutorShared
             continue;
         }
 
-        // Brief adaptive spin/yield before parking on the condvar.
         if idle_spins < 32 {
             idle_spins += 1;
             std::hint::spin_loop();
@@ -958,22 +972,19 @@ fn worker_loop(worker_id: usize, deque: Worker<Task>, shared: Arc<ExecutorShared
             continue;
         }
 
-        // Park safely without lost wakeups using the notification epoch counter.
         let mut epoch = shared.park.mutex.lock().unwrap();
         let observed_epoch = *epoch;
         shared.park.parked.fetch_add(1, Ordering::SeqCst);
 
-        // Re-check for work or shutdown after announcing we are parked.
         if shared.shutdown.load(Ordering::Acquire)
             || !shared.injector.is_empty()
             || shared.pending_tasks.load(Ordering::Acquire) > 0
         {
-            // Check once more if anything is immediately stealable before sleeping.
             if let Some(t) = local.find_task() {
                 shared.park.parked.fetch_sub(1, Ordering::SeqCst);
                 drop(epoch);
                 idle_spins = 0;
-                t();
+                shared.run_task(t);
                 continue;
             }
             if shared.shutdown.load(Ordering::Acquire) {
@@ -984,8 +995,6 @@ fn worker_loop(worker_id: usize, deque: Worker<Task>, shared: Arc<ExecutorShared
         }
 
         if *epoch == observed_epoch {
-            // Timed wait avoids any theoretical missed wakeup if a peer pushes locally
-            // while we transition into sleep.
             let (new_guard, _) = shared
                 .park
                 .cvar
@@ -999,9 +1008,7 @@ fn worker_loop(worker_id: usize, deque: Worker<Task>, shared: Arc<ExecutorShared
     }
 }
 
-// ============================================================================
-// 3. Lock-Free MPSC Mailbox (Dmitry Vyukov Intrusive Linked Queue)
-// ============================================================================
+// Lock-Free MPSC Mailbox (Dmitry Vyukov Intrusive Linked Queue)
 
 struct MpscNode<T> {
     next: AtomicPtr<MpscNode<T>>,
@@ -1136,17 +1143,13 @@ impl<T> Drop for MpscQueue<T> {
     }
 }
 
-// ============================================================================
-// 4. Oneshot Channel (for Request-Reply `ask`)
-// ============================================================================
+// Oneshot Channel (for Request-Reply `ask`)
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AskError {
-    /// Target actor was stopped before receiving the message.
     ActorStopped,
-    /// The reply sender was dropped without sending (e.g., actor panicked during handling).
+    MailboxFull,
     ReplyDropped,
-    /// Timed out waiting for a reply.
     Timeout,
 }
 
@@ -1154,6 +1157,7 @@ impl fmt::Display for AskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AskError::ActorStopped => write!(f, "actor is stopped"),
+            AskError::MailboxFull => write!(f, "actor mailbox is full"),
             AskError::ReplyDropped => write!(f, "reply channel dropped without response"),
             AskError::Timeout => write!(f, "ask timed out"),
         }
@@ -1237,20 +1241,14 @@ pub fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
     )
 }
 
-// ============================================================================
-// 5. Typed Actor Runtime with Atomic Scheduling & Supervision
-// ============================================================================
+// Typed Actor Runtime with Atomic Scheduling, Backpressure & Supervision
 
-/// Supervision strategy applied when an actor panics while processing a message.
 #[derive(Debug, Clone, Copy)]
 pub enum SupervisionStrategy {
-    /// Stop the actor permanently upon panic.
     Stop,
-    /// Restart the actor using its factory closure up to `max_restarts` times.
     Restart { max_restarts: usize },
 }
 
-/// Core trait implemented by all typed actors.
 pub trait Actor: Send + 'static {
     type Message: Send + 'static;
 
@@ -1259,7 +1257,6 @@ pub trait Actor: Send + 'static {
     fn on_restart(&mut self, _ctx: &ActorContext<Self::Message>, _restart_count: usize) {}
 }
 
-/// Execution context passed to an actor during message handling.
 pub struct ActorContext<M: Send + 'static> {
     self_ref: ActorRef<M>,
     restart_count: usize,
@@ -1276,33 +1273,78 @@ impl<M: Send + 'static> ActorContext<M> {
 }
 
 #[derive(PartialEq, Eq)]
-pub struct SendError<M>(pub M);
+pub enum SendError<M> {
+    Full(M),
+    Stopped(M),
+}
 
-impl<M> fmt::Debug for SendError<M> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SendError(..)")
+impl<M> SendError<M> {
+    pub fn into_inner(self) -> M {
+        match self {
+            SendError::Full(m) | SendError::Stopped(m) => m,
+        }
     }
 }
 
-/// Atomic actor scheduling states:
-/// - `IDLE (0)`: Not queued and not running.
-/// - `RUNNING (1)`: Queued on the executor or actively executing on a single worker.
-/// - `NOTIFIED (2)`: `RUNNING` and at least one new message arrived since the current drain check.
-/// - `STOPPED (3)`: Permanently terminated.
+impl<M> fmt::Debug for SendError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendError::Full(_) => write!(f, "SendError::Full(..)"),
+            SendError::Stopped(_) => write!(f, "SendError::Stopped(..)"),
+        }
+    }
+}
+
+impl<M> fmt::Display for SendError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendError::Full(_) => write!(f, "actor mailbox is full"),
+            SendError::Stopped(_) => write!(f, "actor is stopped"),
+        }
+    }
+}
+
+/// Snapshot of combined executor and actor runtime telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemStats {
+    pub executor: ExecutorStats,
+    pub dead_letters: u64,
+    pub actor_restarts: u64,
+}
+
+struct ActorSystemMetrics {
+    dead_letters: AtomicU64,
+    actor_restarts: AtomicU64,
+}
+
+impl ActorSystemMetrics {
+    fn new() -> Self {
+        Self {
+            dead_letters: AtomicU64::new(0),
+            actor_restarts: AtomicU64::new(0),
+        }
+    }
+}
+
+// Atomic actor scheduling states:
+// IDLE (0): not queued or running
+// RUNNING (1): queued on executor or actively executing on one worker
+// NOTIFIED (2): RUNNING and a new message arrived during the current drain
+// STOPPED (3): permanently terminated
 const STATE_IDLE: u8 = 0;
 const STATE_RUNNING: u8 = 1;
 const STATE_NOTIFIED: u8 = 2;
 const STATE_STOPPED: u8 = 3;
 
-/// Maximum messages processed per scheduler turn before yielding back to the executor
-/// for fairness across actors.
 const MAILBOX_BATCH_LIMIT: usize = 64;
 
 trait MailboxEndpoint<M: Send + 'static>: Send + Sync {
-    fn send_msg(self: Arc<Self>, msg: M) -> Result<(), SendError<M>>;
+    fn try_send_msg(self: Arc<Self>, msg: M) -> Result<(), SendError<M>>;
     fn stop(&self);
     fn restarts(&self) -> usize;
     fn is_stopped(&self) -> bool;
+    fn mailbox_len(&self) -> usize;
+    fn mailbox_capacity(&self) -> Option<usize>;
 }
 
 struct ActorCell<A, F>
@@ -1311,10 +1353,11 @@ where
     F: Fn() -> A + Send + Sync + 'static,
 {
     executor: Arc<Executor>,
+    metrics: Arc<ActorSystemMetrics>,
     mailbox: MpscQueue<A::Message>,
-    /// Atomic scheduling state machine guaranteeing at most ONE worker touches `actor`.
+    mailbox_capacity: Option<usize>,
+    mailbox_len: AtomicUsize,
     sched_state: AtomicU8,
-    /// Actor instance protected by the `sched_state` mutual-exclusion invariant.
     actor: UnsafeCell<Option<A>>,
     factory: F,
     strategy: SupervisionStrategy,
@@ -1336,8 +1379,6 @@ where
 {
 }
 
-/// Wrapper implementing `MailboxEndpoint` with access to `Arc<ActorCell>` so transitioning
-/// `IDLE -> RUNNING` immediately schedules `run_turn()` on the `Executor`.
 struct ActorHandle<A, F>
 where
     A: Actor,
@@ -1360,8 +1401,6 @@ where
 
     fn run_turn(self: Arc<Self>) {
         let cell = &self.cell;
-        // Acquire synchronizes with the previous worker's Release `CAS(RUNNING -> IDLE)`
-        // and producers' Release `push` / `CAS(IDLE -> RUNNING)`.
         let mut processed = 0usize;
 
         loop {
@@ -1378,7 +1417,6 @@ where
                 );
             }
 
-            // Drain up to `MAILBOX_BATCH_LIMIT` messages per turn for fairness.
             while processed < MAILBOX_BATCH_LIMIT {
                 if cell.sched_state.load(Ordering::Acquire) == STATE_STOPPED {
                     return;
@@ -1386,7 +1424,10 @@ where
 
                 // SAFETY: Holding the `RUNNING`/`NOTIFIED` state guarantees single-consumer access.
                 let msg = match unsafe { cell.mailbox.pop() } {
-                    Some(m) => m,
+                    Some(m) => {
+                        cell.mailbox_len.fetch_sub(1, Ordering::AcqRel);
+                        m
+                    }
                     None => break,
                 };
                 processed += 1;
@@ -1414,7 +1455,6 @@ where
                     }));
 
                 if outcome.is_err() {
-                    // Drop the potentially corrupted actor instance cleanly.
                     *actor_slot = None;
                     match cell.strategy {
                         SupervisionStrategy::Stop => {
@@ -1422,11 +1462,13 @@ where
                             return;
                         }
                         SupervisionStrategy::Restart { max_restarts } => {
-                            let count = cell.restarts.fetch_add(1, Ordering::AcqRel) + 1;
-                            if count > max_restarts {
+                            let cur_restarts = cell.restarts.load(Ordering::Acquire);
+                            if cur_restarts >= max_restarts {
                                 cell.sched_state.store(STATE_STOPPED, Ordering::Release);
                                 return;
                             }
+                            let count = cell.restarts.fetch_add(1, Ordering::AcqRel) + 1;
+                            cell.metrics.actor_restarts.fetch_add(1, Ordering::Relaxed);
                             let restart_ctx = ActorContext {
                                 self_ref: ActorRef {
                                     endpoint: Arc::clone(&self)
@@ -1442,15 +1484,12 @@ where
                 }
             }
 
-            // If we hit the fairness batch limit, re-schedule onto the executor while
-            // keeping our `RUNNING`/`NOTIFIED` ownership token so no second worker can race.
             if processed >= MAILBOX_BATCH_LIMIT {
                 self.schedule();
                 return;
             }
 
-            // Mailbox observed empty: attempt atomic transition `RUNNING -> IDLE`.
-            // AcqRel publishes all mutations to `cell.actor` to whichever worker runs next.
+            // AcqRel publishes actor mutations to whichever worker runs next.
             match cell.sched_state.compare_exchange(
                 STATE_RUNNING,
                 STATE_IDLE,
@@ -1458,10 +1497,7 @@ where
                 Ordering::Acquire,
             ) {
                 Ok(_) => return,
-                Err(STATE_NOTIFIED) => {
-                    // A producer pushed a new message while we were finishing; loop and drain.
-                    continue;
-                }
+                Err(STATE_NOTIFIED) => continue,
                 Err(STATE_STOPPED) => return,
                 Err(other) => {
                     unreachable!("unexpected actor scheduling state during run_turn: {}", other);
@@ -1476,20 +1512,35 @@ where
     A: Actor,
     F: Fn() -> A + Send + Sync + 'static,
 {
-    fn send_msg(self: Arc<Self>, msg: A::Message) -> Result<(), SendError<A::Message>> {
+    fn try_send_msg(self: Arc<Self>, msg: A::Message) -> Result<(), SendError<A::Message>> {
         if self.cell.sched_state.load(Ordering::Acquire) == STATE_STOPPED {
-            return Err(SendError(msg));
+            self.cell.metrics.dead_letters.fetch_add(1, Ordering::Relaxed);
+            return Err(SendError::Stopped(msg));
         }
 
-        // Enqueue into the lock-free MPSC mailbox first so the message is visible before
-        // any state transition wakes or notifies a worker.
+        if let Some(cap) = self.cell.mailbox_capacity {
+            let mut cur = self.cell.mailbox_len.load(Ordering::Acquire);
+            loop {
+                if cur >= cap {
+                    return Err(SendError::Full(msg));
+                }
+                match self.cell.mailbox_len.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        } else {
+            self.cell.mailbox_len.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Enqueue before state transitions so the message is visible to any woken worker.
         self.cell.mailbox.push(msg);
 
-        // Atomic scheduling state machine:
-        // - IDLE     -> RUNNING  (we won scheduling rights; submit to executor!)
-        // - RUNNING  -> NOTIFIED (running worker will re-check mailbox before going IDLE)
-        // - NOTIFIED -> no-op
-        // - STOPPED  -> no-op
         loop {
             match self.cell.sched_state.load(Ordering::Acquire) {
                 STATE_IDLE => {
@@ -1523,7 +1574,11 @@ where
                         return Ok(());
                     }
                 }
-                STATE_NOTIFIED | STATE_STOPPED => return Ok(()),
+                STATE_NOTIFIED => return Ok(()),
+                STATE_STOPPED => {
+                    self.cell.metrics.dead_letters.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
                 _ => unreachable!(),
             }
         }
@@ -1539,6 +1594,14 @@ where
 
     fn is_stopped(&self) -> bool {
         self.cell.sched_state.load(Ordering::Acquire) == STATE_STOPPED
+    }
+
+    fn mailbox_len(&self) -> usize {
+        self.cell.mailbox_len.load(Ordering::Acquire)
+    }
+
+    fn mailbox_capacity(&self) -> Option<usize> {
+        self.cell.mailbox_capacity
     }
 }
 
@@ -1556,12 +1619,15 @@ impl<M: Send + 'static> Clone for ActorRef<M> {
 }
 
 impl<M: Send + 'static> ActorRef<M> {
-    /// Fire-and-forget asynchronous message send into the actor's lock-free mailbox.
-    pub fn send(&self, msg: M) -> Result<(), SendError<M>> {
-        Arc::clone(&self.endpoint).send_msg(msg)
+    /// Non-blocking enqueue into the actor mailbox; returns `SendError::Full` when bounded capacity is reached.
+    pub fn try_send(&self, msg: M) -> Result<(), SendError<M>> {
+        Arc::clone(&self.endpoint).try_send_msg(msg)
     }
 
-    /// Request-reply pattern using a oneshot reply channel.
+    pub fn send(&self, msg: M) -> Result<(), SendError<M>> {
+        self.try_send(msg)
+    }
+
     pub fn ask<R, F>(&self, build_msg: F) -> Result<R, AskError>
     where
         R: Send + 'static,
@@ -1569,11 +1635,13 @@ impl<M: Send + 'static> ActorRef<M> {
     {
         let (tx, rx) = oneshot();
         let msg = build_msg(tx);
-        self.send(msg).map_err(|_| AskError::ActorStopped)?;
+        self.try_send(msg).map_err(|err| match err {
+            SendError::Full(_) => AskError::MailboxFull,
+            SendError::Stopped(_) => AskError::ActorStopped,
+        })?;
         rx.recv()
     }
 
-    /// Request-reply with timeout.
     pub fn ask_timeout<R, F>(&self, build_msg: F, timeout: Duration) -> Result<R, AskError>
     where
         R: Send + 'static,
@@ -1581,7 +1649,10 @@ impl<M: Send + 'static> ActorRef<M> {
     {
         let (tx, rx) = oneshot();
         let msg = build_msg(tx);
-        self.send(msg).map_err(|_| AskError::ActorStopped)?;
+        self.try_send(msg).map_err(|err| match err {
+            SendError::Full(_) => AskError::MailboxFull,
+            SendError::Stopped(_) => AskError::ActorStopped,
+        })?;
         rx.recv_timeout(timeout)
     }
 
@@ -1596,31 +1667,50 @@ impl<M: Send + 'static> ActorRef<M> {
     pub fn is_stopped(&self) -> bool {
         self.endpoint.is_stopped()
     }
+
+    pub fn mailbox_len(&self) -> usize {
+        self.endpoint.mailbox_len()
+    }
+
+    pub fn mailbox_capacity(&self) -> Option<usize> {
+        self.endpoint.mailbox_capacity()
+    }
 }
 
 /// Actor runtime hosting typed actors on top of a work-stealing `Executor`.
 pub struct ActorSystem {
     executor: Arc<Executor>,
+    metrics: Arc<ActorSystemMetrics>,
 }
 
 impl ActorSystem {
     pub fn new(executor: Arc<Executor>) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            metrics: Arc::new(ActorSystemMetrics::new()),
+        }
     }
 
-    /// Spawns a supervised actor created from `factory` with the given `SupervisionStrategy`.
-    pub fn spawn_supervised<A, F>(
+    fn spawn_internal<A, F>(
         &self,
         factory: F,
         strategy: SupervisionStrategy,
+        mailbox_capacity: Option<usize>,
     ) -> ActorRef<A::Message>
     where
         A: Actor,
         F: Fn() -> A + Send + Sync + 'static,
     {
+        if let Some(cap) = mailbox_capacity {
+            assert!(cap >= 1, "bounded mailbox capacity must be >= 1");
+        }
+
         let cell = Arc::new(ActorCell {
             executor: Arc::clone(&self.executor),
+            metrics: Arc::clone(&self.metrics),
             mailbox: MpscQueue::new(),
+            mailbox_capacity,
+            mailbox_len: AtomicUsize::new(0),
             sched_state: AtomicU8::new(STATE_IDLE),
             actor: UnsafeCell::new(None),
             factory,
@@ -1632,7 +1722,6 @@ impl ActorSystem {
             cell: Arc::clone(&cell),
         });
 
-        // Initialize actor state eagerly before returning `ActorRef`.
         let init_ctx = ActorContext {
             self_ref: ActorRef {
                 endpoint: Arc::clone(&handle),
@@ -1641,8 +1730,7 @@ impl ActorSystem {
         };
         let mut instance = (cell.factory)();
         instance.on_start(&init_ctx);
-        // SAFETY: `cell` has not been shared with any worker yet (state is `IDLE`,
-        // `ActorRef` has not escaped `spawn_supervised`).
+        // SAFETY: `cell` has not escaped `spawn_internal` yet (state is `IDLE`).
         unsafe {
             *cell.actor.get() = Some(instance);
         }
@@ -1650,7 +1738,31 @@ impl ActorSystem {
         ActorRef { endpoint: handle }
     }
 
-    /// Spawns an unsupervised actor (stops on panic) directly from a value.
+    pub fn spawn_supervised<A, F>(
+        &self,
+        factory: F,
+        strategy: SupervisionStrategy,
+    ) -> ActorRef<A::Message>
+    where
+        A: Actor,
+        F: Fn() -> A + Send + Sync + 'static,
+    {
+        self.spawn_internal(factory, strategy, None)
+    }
+
+    pub fn spawn_supervised_bounded<A, F>(
+        &self,
+        factory: F,
+        strategy: SupervisionStrategy,
+        capacity: usize,
+    ) -> ActorRef<A::Message>
+    where
+        A: Actor,
+        F: Fn() -> A + Send + Sync + 'static,
+    {
+        self.spawn_internal(factory, strategy, Some(capacity))
+    }
+
     pub fn spawn<A: Actor>(&self, actor: A) -> ActorRef<A::Message> {
         let slot = Mutex::new(Some(actor));
         self.spawn_supervised(
@@ -1664,24 +1776,41 @@ impl ActorSystem {
         )
     }
 
+    pub fn spawn_bounded<A: Actor>(&self, actor: A, capacity: usize) -> ActorRef<A::Message> {
+        let slot = Mutex::new(Some(actor));
+        self.spawn_supervised_bounded(
+            move || {
+                slot.lock()
+                    .unwrap()
+                    .take()
+                    .expect("unsupervised actor factory called more than once")
+            },
+            SupervisionStrategy::Stop,
+            capacity,
+        )
+    }
+
     pub fn executor(&self) -> &Arc<Executor> {
         &self.executor
     }
+
+    pub fn stats(&self) -> SystemStats {
+        SystemStats {
+            executor: self.executor.stats(),
+            dead_letters: self.metrics.dead_letters.load(Ordering::Relaxed),
+            actor_restarts: self.metrics.actor_restarts.load(Ordering::Relaxed),
+        }
+    }
 }
 
-// ============================================================================
-// 6. Stress Tests & Benchmarks
-// ============================================================================
+// Stress Tests & Benchmarks
 
-/// Test 1: Chase-Lev Deque Concurrent Stress Test
-/// 1 producer + N thieves pushing/popping/stealing 200,000 unique items starting from
-/// tiny capacity 16 (forcing repeated dynamic buffer growth under contention).
 fn test_chase_lev_stress() {
-    println!("=== [Test 1] Chase-Lev Work-Stealing Deque Concurrent Stress Test ===");
+    println!("[Test 1] Chase-Lev Work-Stealing Deque Concurrent Stress Test");
     const TOTAL_ITEMS: usize = 200_000;
     const NUM_THIEVES: usize = 4;
 
-    let (worker, stealer) = new_deque::<usize>(16); // tiny initial cap forces ~14 dynamic resizes
+    let (worker, stealer) = new_deque::<usize>(16);
     let producer_done = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(
         (0..=TOTAL_ITEMS)
@@ -1709,7 +1838,6 @@ fn test_chase_lev_stress() {
                     Steal::Retry => std::hint::spin_loop(),
                     Steal::Empty => {
                         if done.load(Ordering::Acquire) {
-                            // One final drain sweep after producer finishes.
                             match s.steal() {
                                 Steal::Success(v) => {
                                     let prev = seen_ref[v].fetch_add(1, Ordering::Relaxed);
@@ -1730,12 +1858,10 @@ fn test_chase_lev_stress() {
         }));
     }
 
-    // Producer pushes 1..=TOTAL_ITEMS in bursts and interleaves LIFO pops.
     let mut owner_count: usize = 0;
     let mut owner_sum: u128 = 0;
     for i in 1..=TOTAL_ITEMS {
         worker.push(i);
-        // Interleave owner pops every 3rd push so owner & thieves actively contend.
         if i % 3 == 0 {
             if let Some(v) = worker.pop() {
                 let prev = seen[v].fetch_add(1, Ordering::Relaxed);
@@ -1745,7 +1871,6 @@ fn test_chase_lev_stress() {
             }
         }
     }
-    // Drain remaining items concurrently with thieves.
     while let Some(v) = worker.pop() {
         let prev = seen[v].fetch_add(1, Ordering::Relaxed);
         assert_eq!(prev, 0, "DUPLICATE item popped during drain: {}", v);
@@ -1791,7 +1916,6 @@ fn test_chase_lev_stress() {
     println!("  PASS: 0 duplicates, 0 lost items, safe dynamic growth verified.\n");
 }
 
-/// Test 2: Work-Stealing Divide-and-Conquer Benchmarks (Parallel Quicksort & Parallel Fibonacci)
 fn seq_fib(n: u64) -> u64 {
     if n <= 1 {
         n
@@ -1811,7 +1935,6 @@ fn par_fib(exec: &Executor, n: u64) -> u64 {
 fn partition(slice: &mut [u64]) -> usize {
     let len = slice.len();
     let mid = len / 2;
-    // Median-of-three pivot selection for balanced partitions.
     if slice[mid] < slice[0] {
         slice.swap(0, mid);
     }
@@ -1835,7 +1958,6 @@ fn partition(slice: &mut [u64]) -> usize {
 
 fn seq_quicksort(slice: &mut [u64]) {
     if slice.len() <= 32 {
-        // Insertion sort for small slices.
         for i in 1..slice.len() {
             let mut j = i;
             while j > 0 && slice[j - 1] > slice[j] {
@@ -1867,11 +1989,10 @@ fn par_quicksort(exec: &Executor, slice: &mut [u64]) {
 
 fn test_workstealing_benchmarks(exec: &Arc<Executor>) {
     println!(
-        "=== [Test 2] Work-Stealing Divide-and-Conquer Benchmarks ({} workers) ===",
+        "[Test 2] Work-Stealing Divide-and-Conquer Benchmarks ({} workers)",
         exec.num_workers()
     );
 
-    // 2a. Parallel Fibonacci
     const FIB_N: u64 = 41;
     let t_seq_fib = Instant::now();
     let expected_fib = seq_fib(FIB_N);
@@ -1891,7 +2012,6 @@ fn test_workstealing_benchmarks(exec: &Arc<Executor>) {
         seq_fib_ms / par_fib_ms
     );
 
-    // 2b. Parallel Quicksort
     const N: usize = 2_000_000;
     let mut rng = XorShift64::new(0xDEAD_BEEF_CAFE_BABE);
     let base: Vec<u64> = (0..N).map(|_| rng.next_u64()).collect();
@@ -1918,12 +2038,11 @@ fn test_workstealing_benchmarks(exec: &Arc<Executor>) {
     println!("  PASS: Exact outputs verified with multi-core speedup.\n");
 }
 
-/// Test 3: Actor Runtime Stress Tests (Ring, Fan-Out/Fan-In, Supervision)
 fn test_actor_runtime(exec: &Arc<Executor>) {
-    println!("=== [Test 3] Typed Actor Runtime Stress Tests ===");
+    println!("[Test 3] Typed Actor Runtime Stress Tests");
     let system = ActorSystem::new(Arc::clone(exec));
 
-    // --- 3a. 100-Actor Ring Passing 50,000 Messages ---
+    // 3a. 100-actor ring passing 50,000 messages
     enum RingMsg {
         SetNext(ActorRef<RingMsg>),
         Token {
@@ -1995,7 +2114,7 @@ fn test_actor_runtime(exec: &Arc<Executor>) {
         (RING_HOPS as f64) / (ring_ms / 1000.0)
     );
 
-    // --- 3b. Fan-Out / Fan-In Aggregator ---
+    // 3b. Fan-out / fan-in aggregator
     enum WorkerMsg {
         Compute {
             value: u64,
@@ -2008,7 +2127,6 @@ fn test_actor_runtime(exec: &Arc<Executor>) {
         fn on_message(&mut self, msg: WorkerMsg, _ctx: &ActorContext<WorkerMsg>) {
             match msg {
                 WorkerMsg::Compute { value, reply_to } => {
-                    // Compute value^2 and forward to aggregator.
                     let _ = reply_to.send(AggMsg::Partial(value * value));
                 }
             }
@@ -2088,7 +2206,6 @@ fn test_actor_runtime(exec: &Arc<Executor>) {
         })
         .expect("fan-out/fan-in failed");
     let fan_ms = t_fan.elapsed().as_secs_f64() * 1000.0;
-    // sum_{i=1}^n i^2 = n(n+1)(2n+1)/6
     let expected_sq_sum = FAN_OUT_ITEMS * (FAN_OUT_ITEMS + 1) * (2 * FAN_OUT_ITEMS + 1) / 6;
     assert_eq!(actual_sq_sum, expected_sq_sum);
     println!(
@@ -2096,7 +2213,7 @@ fn test_actor_runtime(exec: &Arc<Executor>) {
         FAN_OUT_ITEMS, NUM_COMPUTE_WORKERS, actual_sq_sum, fan_ms
     );
 
-    // --- 3c. Supervision: Panic Catching & Automatic Actor Restart ---
+    // 3c. Supervision: panic catching and automatic actor restart
     enum CounterMsg {
         Add(i64),
         Get(OneshotSender<(i64, usize)>),
@@ -2140,12 +2257,9 @@ fn test_actor_runtime(exec: &Arc<Executor>) {
     let (v1, r1) = supervised.ask(CounterMsg::Get).unwrap();
     assert_eq!((v1, r1), (42, 0));
 
-    // Temporarily silence default panic stderr output during our controlled crash test.
     let prev_hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
 
-    // Crash #1: `ask` receives `Err(AskError::ReplyDropped)` instead of hanging,
-    // and the supervisor restarts the actor cleanly with fresh state (`value = 0`).
     let crash1 = supervised.ask(CounterMsg::Crash);
     assert_eq!(crash1, Err(AskError::ReplyDropped));
 
@@ -2157,16 +2271,14 @@ fn test_actor_runtime(exec: &Arc<Executor>) {
     assert_eq!(r2, 1, "restart count should be 1");
     assert_eq!(restart_hook_count.load(Ordering::Acquire), 1);
 
-    // Crash #2 (still within max_restarts = 2)
     assert_eq!(supervised.ask(CounterMsg::Crash), Err(AskError::ReplyDropped));
     let (v3, r3) = supervised.ask(CounterMsg::Get).unwrap();
     assert_eq!((v3, r3), (0, 2));
 
-    // Crash #3 exceeds max_restarts = 2 -> actor transitions to STOPPED
     assert_eq!(supervised.ask(CounterMsg::Crash), Err(AskError::ReplyDropped));
-    // Give executor a moment to settle the final STOPPED transition, then verify rejection.
     exec.wait_idle();
     assert!(supervised.is_stopped(), "actor should stop after exceeding max_restarts");
+    assert_eq!(supervised.restart_count(), 2);
     assert_eq!(supervised.ask(CounterMsg::Get), Err(AskError::ActorStopped));
 
     panic::set_hook(prev_hook);
@@ -2175,7 +2287,149 @@ fn test_actor_runtime(exec: &Arc<Executor>) {
         "  3c. Supervision: crash #1 -> restarted (state reset 42->0, count=1), \
          crash #2 -> restarted (count=2), crash #3 -> stopped (max_restarts=2)."
     );
-    println!("  PASS: Ring, fan-out/fan-in, oneshot ask, and supervision verified.\n");
+
+    // 3d. Bounded mailbox backpressure and recovery after draining
+    struct Gate {
+        entered: Mutex<bool>,
+        entered_cv: Condvar,
+        released: Mutex<bool>,
+        released_cv: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Mutex::new(false),
+                entered_cv: Condvar::new(),
+                released: Mutex::new(false),
+                released_cv: Condvar::new(),
+            })
+        }
+
+        fn enter_and_wait(&self) {
+            {
+                let mut e = self.entered.lock().unwrap();
+                *e = true;
+                self.entered_cv.notify_all();
+            }
+            let mut r = self.released.lock().unwrap();
+            while !*r {
+                r = self.released_cv.wait(r).unwrap();
+            }
+        }
+
+        fn wait_until_entered(&self) {
+            let mut e = self.entered.lock().unwrap();
+            while !*e {
+                e = self.entered_cv.wait(e).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            let mut r = self.released.lock().unwrap();
+            *r = true;
+            self.released_cv.notify_all();
+        }
+    }
+
+    enum BoundedMsg {
+        Hold(Arc<Gate>),
+        Record(u64),
+        Sum(OneshotSender<u64>),
+    }
+
+    struct BoundedActor {
+        sum: u64,
+    }
+
+    impl Actor for BoundedActor {
+        type Message = BoundedMsg;
+        fn on_message(&mut self, msg: BoundedMsg, _ctx: &ActorContext<BoundedMsg>) {
+            match msg {
+                BoundedMsg::Hold(g) => g.enter_and_wait(),
+                BoundedMsg::Record(v) => self.sum += v,
+                BoundedMsg::Sum(tx) => tx.send(self.sum),
+            }
+        }
+    }
+
+    const MAILBOX_CAP: usize = 4;
+    let bounded = system.spawn_bounded(BoundedActor { sum: 0 }, MAILBOX_CAP);
+    assert_eq!(bounded.mailbox_capacity(), Some(MAILBOX_CAP));
+
+    let gate = Gate::new();
+    bounded.try_send(BoundedMsg::Hold(Arc::clone(&gate))).unwrap();
+    gate.wait_until_entered();
+
+    for v in 1..=MAILBOX_CAP as u64 {
+        bounded.try_send(BoundedMsg::Record(v)).expect("mailbox should accept up to capacity");
+    }
+    assert_eq!(bounded.mailbox_len(), MAILBOX_CAP);
+
+    let rejected = bounded.try_send(BoundedMsg::Record(99));
+    match rejected {
+        Err(SendError::Full(BoundedMsg::Record(99))) => {}
+        other => panic!("expected SendError::Full(Record(99)), got {:?}", other),
+    }
+    assert_eq!(bounded.ask(BoundedMsg::Sum), Err(AskError::MailboxFull));
+
+    gate.release();
+    exec.wait_idle();
+    assert_eq!(bounded.mailbox_len(), 0);
+    let drained_sum = bounded
+        .ask_timeout(BoundedMsg::Sum, Duration::from_secs(2))
+        .expect("bounded actor should recover after draining");
+    assert_eq!(drained_sum, 10);
+
+    bounded.try_send(BoundedMsg::Record(32)).expect("try_send should succeed after drain");
+    let final_sum = bounded.ask(BoundedMsg::Sum).unwrap();
+    assert_eq!(final_sum, 42);
+    assert_eq!(bounded.mailbox_len(), 0);
+    println!(
+        "  3d. Bounded Mailbox Backpressure (cap={}): filled 4/4, rejected overflow with SendError::Full & AskError::MailboxFull, recovered after drain (sum={}).",
+        MAILBOX_CAP, final_sum
+    );
+
+    // 3e. Dead-letter accounting on stopped actors
+    let dl_before = system.stats().dead_letters;
+    assert_eq!(dl_before, 1, "expected 1 dead letter from stopped supervised actor ask");
+
+    bounded.stop();
+    assert!(bounded.is_stopped());
+    const DEAD_SENDS: u64 = 5;
+    for i in 0..DEAD_SENDS {
+        match bounded.try_send(BoundedMsg::Record(i)) {
+            Err(SendError::Stopped(BoundedMsg::Record(v))) => assert_eq!(v, i),
+            other => panic!("expected SendError::Stopped, got {:?}", other),
+        }
+    }
+    let dl_after = system.stats().dead_letters;
+    assert_eq!(dl_after, dl_before + DEAD_SENDS);
+    println!(
+        "  3e. Dead-Letter Accounting: {} rejected sends to stopped actor recorded (total dead_letters={}).",
+        DEAD_SENDS, dl_after
+    );
+
+    // 3f. Work-stealing and runtime telemetry counters
+    exec.wait_idle();
+    let stats = system.stats();
+    assert!(stats.executor.tasks_executed > 0, "tasks_executed must be > 0");
+    assert!(stats.executor.local_pops > 0, "local_pops must be > 0");
+    if exec.num_workers() > 1 {
+        assert!(stats.executor.tasks_stolen > 0, "tasks_stolen must be > 0 on multi-worker executor");
+    }
+    assert_eq!(stats.actor_restarts, 2, "expected exactly 2 actor restarts");
+    assert_eq!(stats.dead_letters, dl_after, "dead_letters counter mismatch");
+    println!(
+        "  3f. Runtime Telemetry: tasks_executed={} | local_pops={} | injector_pops={} | tasks_stolen={} | actor_restarts={} | dead_letters={}",
+        stats.executor.tasks_executed,
+        stats.executor.local_pops,
+        stats.executor.injector_pops,
+        stats.executor.tasks_stolen,
+        stats.actor_restarts,
+        stats.dead_letters
+    );
+    println!("  PASS: Ring, fan-out/fan-in, supervision, backpressure, dead-letters, and telemetry verified.\n");
 }
 
 fn main() {
@@ -2185,17 +2439,12 @@ fn main() {
     println!("Work-Stealing Executor & Typed Actor Runtime (Rust std only)");
     println!("Detected logical CPUs: {}\n", cpus);
 
-    // 1. Standalone Chase-Lev deque stress test
     test_chase_lev_stress();
 
-    // 2. Work-stealing executor + divide-and-conquer benchmarks
     let exec = Executor::new(cpus);
     test_workstealing_benchmarks(&exec);
-
-    // 3. Actor runtime stress tests
     test_actor_runtime(&exec);
 
-    // Clean graceful shutdown
     exec.shutdown();
     println!("All tests and benchmarks PASSED with clean graceful shutdown!");
 }
